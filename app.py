@@ -10,7 +10,8 @@ st.set_page_config(
     layout="wide"
 )
 
-MODEL_NAME = "gemini-3.8-flash"
+FAST_MODEL = "gemini-3.5-flash-lite"
+DETAIL_MODEL = "gemini-3.8-flash"
 
 QUESTION_BANK = {
     "Part 1": [
@@ -66,12 +67,21 @@ if "current_question" not in st.session_state:
 if "evaluation_result" not in st.session_state:
     st.session_state.evaluation_result = None
 
-# Đọc API Key cấu hình sẵn trên Streamlit Cloud (nếu có)
 default_api_key = ""
 try:
     default_api_key = st.secrets.get("GEMINI_API_KEY", "")
 except Exception:
     default_api_key = ""
+
+
+def build_config(thinking_level: str):
+    """Tạo cấu hình thinking_level an toàn cho dòng Gemini 3+."""
+    try:
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level)
+        )
+    except Exception:
+        return None
 
 
 def generate_ai_question(api_key: str, part: str, custom_topic: str) -> str:
@@ -87,17 +97,18 @@ def generate_ai_question(api_key: str, part: str, custom_topic: str) -> str:
         "Chỉ trả về nội dung câu hỏi tiếng Anh, không thêm lời chào hay giải thích."
     )
 
+    config = build_config("minimal")
     last_error = None
-    for attempt in range(3):
+    for model_name in [FAST_MODEL, DETAIL_MODEL]:
         try:
-            response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+            kwargs = {"model": model_name, "contents": prompt}
+            if config is not None:
+                kwargs["config"] = config
+            response = client.models.generate_content(**kwargs)
             return response.text.strip()
         except Exception as e:
             last_error = e
-            if ("503" in str(e) or "UNAVAILABLE" in str(e)) and attempt < 2:
-                time.sleep(2 * (attempt + 1))
-                continue
-            raise e
+            continue
     raise last_error
 
 
@@ -132,6 +143,10 @@ Trả lời THẬT NGẮN GỌN, đi thẳng vào trọng tâm gồm đúng 4 m�
 ### 4. Phiên bản nâng cấp (Band {target_band}+)
 Viết lại ngắn gọn dựa trên ý của thí sinh, **in đậm** 3–5 cụm từ ăn điểm.
 """
+        model_plan = [
+            (FAST_MODEL, "minimal"),
+            (DETAIL_MODEL, "minimal"),
+        ]
     else:
         prompt = f"""
 Bạn là giám khảo chấm thi IELTS Speaking chuyên nghiệp theo đúng thang chấm điểm chính thức.
@@ -152,6 +167,10 @@ Bảng Markdown 4 cột: Câu đã nói | Vấn đề | Cách nói chuẩn hơn 
 ### 6. Bài mẫu nâng cấp (Band {target_band}+)
 Viết lại dựa trên chính ý tưởng của thí sinh, **in đậm** từ vựng/collocations hay và giải nghĩa ngắn bên dưới.
 """
+        model_plan = [
+            (DETAIL_MODEL, "low"),
+            (FAST_MODEL, "low"),
+        ]
 
     contents = [
         prompt,
@@ -159,31 +178,14 @@ Viết lại dựa trên chính ý tưởng của thí sinh, **in đậm** từ 
     ]
 
     last_error = None
-    for attempt in range(3):
+    for idx, (model_name, level) in enumerate(model_plan):
         yielded_any = False
+        config = build_config(level)
         try:
-            if fast_mode:
-                try:
-                    response = client.models.generate_content_stream(
-                        model=MODEL_NAME,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            thinking_config=types.ThinkingConfig(thinking_budget=0)
-                        )
-                    )
-                    for chunk in response:
-                        if chunk.text:
-                            yielded_any = True
-                            yield chunk.text
-                    return
-                except Exception as fast_err:
-                    if yielded_any or "503" in str(fast_err) or "UNAVAILABLE" in str(fast_err):
-                        raise fast_err
-
-            response = client.models.generate_content_stream(
-                model=MODEL_NAME,
-                contents=contents
-            )
+            kwargs = {"model": model_name, "contents": contents}
+            if config is not None:
+                kwargs["config"] = config
+            response = client.models.generate_content_stream(**kwargs)
             for chunk in response:
                 if chunk.text:
                     yielded_any = True
@@ -191,8 +193,10 @@ Viết lại dựa trên chính ý tưởng của thí sinh, **in đậm** từ 
             return
         except Exception as e:
             last_error = e
-            if (not yielded_any) and ("503" in str(e) or "UNAVAILABLE" in str(e)) and attempt < 2:
-                time.sleep(3 * (attempt + 1))
+            if yielded_any:
+                raise e
+            if idx < len(model_plan) - 1:
+                time.sleep(1)
                 continue
             raise e
 
@@ -222,7 +226,7 @@ with st.sidebar:
 
     speed_mode = st.radio(
         "Chế độ chấm điểm:",
-        ["⚡ Chấm nhanh (khuyên dùng)", "📝 Chấm chi tiết (6 mục)"],
+        ["⚡ Siêu nhanh (Flash-Lite)", "📝 Chấm chi tiết (6 mục)"],
         index=0
     )
     fast_mode = speed_mode.startswith("⚡")
@@ -273,7 +277,10 @@ with col2:
 st.divider()
 
 st.subheader("🎤 Ghi âm câu trả lời của bạn")
-audio_value = st.audio_input("Nhấn biểu tượng Micro để bắt đầu nói, nhấn lại để dừng:")
+audio_value = st.audio_input(
+    "Nhấn biểu tượng Micro để bắt đầu nói, nhấn lại để dừng:",
+    sample_rate=16000
+)
 
 just_evaluated = False
 if audio_value is not None:
